@@ -79,6 +79,7 @@ class Bridge:
 
     async def call(self, op, **args):
         path = socket_path(int(os.getenv("FREEFALL_PORT", "8765")))
+        require_private = os.getenv("FREEFALL_MCP_REQUIRE_PRIVATE_SESSION") == "1"
         conn = None
         if sys.platform == "win32":
             conn = await self._open_windows(path)
@@ -91,6 +92,8 @@ class Bridge:
         if conn is not None:
             reader, writer, token = conn
             request = dict(op=op, **args)
+            if require_private:
+                request = dict(op="private_control", request=request)
             if token is not None:
                 request["token"] = token
             try:
@@ -106,6 +109,8 @@ class Bridge:
             if "value" in response:
                 await self.close()
                 return response["value"]
+        if require_private:
+            raise ValueError("no verified private session; refusing local screen capture")
         if not self.local:
             self.local = Session(load_config())
         return await self.local.call(op, **args)

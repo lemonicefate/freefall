@@ -191,6 +191,10 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if a.listen {
+        eprintln!("--listen is currently supported on Windows only");
+        return 2;
+    }
     let print = |line: String| println!("{line}");
     // A run without --text only checks the connection: it builds no screen
     // backend at all (on Wayland that would open the screen-share dialog and

@@ -43,6 +43,53 @@ session:
 $env:CARGO_TARGET_DIR = "C:\ft"
 ```
 
+## External MCP listener (Windows fork)
+
+Use the listener when an external agent owns planning and sends direct
+commands via MCP, without starting a Freefall model task. Build the Windows
+client from this checkout and run its matching Python brain (the same checkout),
+not an older installed brain.
+
+For example, in PowerShell from the repo root, with Freefall's Python
+dependencies installed, use two terminals. Choose a free loopback port and
+generate a fresh owner token:
+
+```powershell
+$env:FREEFALL_PORT = "18767"
+$env:FREEFALL_OWNER_TOKEN = python -c "import secrets; print(secrets.token_hex(32))"
+$env:FREEFALL_OWNER_BRAIN = "ws://127.0.0.1:18767/v1/session"
+$env:FREEFALL_PROVIDER = "fake:demo"
+$env:FREEFALL_DECIDER = "local"
+$env:FREEFALL_STT = "off"
+# Start the brain in a child process; keep these variables in this terminal.
+Start-Process python -ArgumentList "-m freefall serve --host 127.0.0.1 --port 18767 --provider fake:demo --decider local --stt off --only-named-hosted"
+# Open a dedicated test app before launching this bounded session.
+.\clients\target\debug\freefall-windows.exe --brain $env:FREEFALL_OWNER_BRAIN --private notepad --mode background --listen --seconds 120
+```
+
+The MCP server must also use this checkout and the same port, with
+`FREEFALL_MCP_REQUIRE_PRIVATE_SESSION=1`. In the other terminal:
+
+```powershell
+$env:FREEFALL_PORT = "18767"
+$env:FREEFALL_MCP_REQUIRE_PRIVATE_SESSION = "1"
+$env:FREEFALL_PROVIDER = "fake:demo"
+$env:FREEFALL_DECIDER = "local"
+$env:FREEFALL_STT = "off"
+python -m freefall mcp
+```
+
+Use this command and environment in the MCP client configuration. The private
+control bridge refuses unverified or non-private Windows sessions and never
+falls back to full-screen capture when disconnected. It permits
+`observe`, `act`, `tasks`, `task_status`, `stop` and dry-run/background
+mode selection; autonomous model tasks are not supported on this path.
+No initial `--text` is sent, and the client keeps pumping until the explicit
+time budget expires or Esc twice stops it. Confirm the recipient disclosure
+before capture. Stop the separately launched brain when finished.
+MCP screenshots are still returned to the calling agent; only use synthetic or
+otherwise approved content. The original CLI behavior is unchanged.
+
 ## What each part does
 
 | Part | Windows API | Decisions (tested on any OS) |

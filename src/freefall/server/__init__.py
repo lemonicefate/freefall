@@ -195,12 +195,26 @@ class Hub:
                     presented = req.pop("token", None) if isinstance(req, dict) else None
                     if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
                         raise ValueError("unauthorized")
+                private_control = req.get("op") == "private_control"
+                if private_control:
+                    req = req.get("request")
+                    if not isinstance(req, dict) or req.get("op") not in {
+                        "observe", "act", "tasks", "task_status", "stop", "set_mode",
+                    }:
+                        raise ValueError("private control only supports direct external MCP actions")
+                    if req.get("op") == "set_mode" and req.get("mode") not in {"dry-run", "background"}:
+                        raise ValueError("private control only supports dry-run or background")
                 if not self.sessions:
                     result = {"offline": True}
                 elif len(self.sessions) > 1:
                     raise ValueError("connect only one app for MCP control")
                 else:
-                    result = {"value": await next(iter(self.sessions)).call(**req)}
+                    session = next(iter(self.sessions))
+                    if private_control and not (
+                        session.owner and session.private_capture and session.platform == "windows"
+                    ):
+                        raise ValueError("no verified private Windows session; refusing control")
+                    result = {"value": await session.call(**req)}
             except ValueError as exc:
                 result = {"error": str(exc)}
             except Exception:

@@ -26,6 +26,8 @@ use crate::transport::{Transport, WsTransport};
 pub struct Args {
     pub brain: String,
     pub text: Option<String>,
+    /// Keep a private Windows session connected for external MCP actions.
+    pub listen: bool,
     pub mode: Mode,
     pub private: Option<String>,
     pub fake: bool,
@@ -39,6 +41,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args {
         brain: DEFAULT_BRAIN_URL.into(),
         text: None,
+        listen: false,
         mode: Mode::DryRun,
         private: None,
         fake: false,
@@ -51,6 +54,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         match flag.as_str() {
             "--brain" => a.brain = value()?,
             "--text" => a.text = Some(value()?),
+            "--listen" => a.listen = true,
             "--mode" => a.mode = Mode::parse(&value()?).ok_or("mode is dry-run, background, guide or drive")?,
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
@@ -79,10 +83,29 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
+    if a.listen {
+        if a.text.is_some()
+            || a.private.as_ref().is_none_or(|name| name.trim().is_empty())
+            || a.mode != Mode::Background
+            || a.seconds == 0
+        {
+            return Err("--listen needs --private APP, --mode background, positive --seconds and no --text".into());
+        }
+        let uri = a
+            .brain
+            .parse::<tungstenite::http::Uri>()
+            .map_err(|_| "invalid brain URL")?;
+        if uri.scheme_str() != Some("ws")
+            || uri.host() != Some("127.0.0.1")
+            || uri.path_and_query().map(|p| p.as_str()) != Some("/v1/session")
+        {
+            return Err("--listen requires a local loopback brain (ws://127.0.0.1:PORT/v1/session)".into());
+        }
+    }
     Ok(a)
 }
 
-pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --listen] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -214,6 +237,9 @@ pub fn run_with_output(
     // (Session::start fails otherwise); any other brain is named unverified.
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
+    if a.listen && !a.fake && !verified {
+        return Err("--listen requires a verified owner brain; no frame was sent".into());
+    }
     cfg.mode = a.mode;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
@@ -248,10 +274,10 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if a.text.is_none() && !a.listen {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // Real runs: the user accepts the recipients before the first frame.
     if let Some(gate) = &mut hooks.consent {
         // A brain on another machine receives the screen itself.
@@ -268,9 +294,13 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    c.send_text(text)?;
+    if let Some(text) = &a.text {
+        c.send_text(text)?;
+    } else {
+        output("listening for external MCP actions (Esc twice to stop)".into());
+    }
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed(), a.listen);
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -330,6 +360,7 @@ fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
+    listen: bool,
 ) -> Result<(), String> {
     let mut last_frame = Duration::ZERO;
     loop {
@@ -346,7 +377,7 @@ fn wait_for_task<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) => match t.state.as_str() {
+            Some(BrainEvent::TaskUpdated(t)) if !listen => match t.state.as_str() {
                 "done" => return Ok(()),
                 "stopped" => return Err("task stopped".into()),
                 _ => {}
@@ -367,7 +398,7 @@ fn wait_for_task<T: Transport>(
             last_frame = elapsed();
         }
     }
-    Err(TASK_TIMEOUT.into())
+    if listen { Ok(()) } else { Err(TASK_TIMEOUT.into()) }
 }
 
 #[cfg(test)]
@@ -703,7 +734,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), false);
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -714,7 +745,7 @@ mod tests {
         use crate::transport::mem_pair;
         use serde_json::json;
 
-        let check = |states: &[&str], seconds, expected, frames| {
+        let check = |states: &[&str], seconds, expected, frames, listen| {
             let (transport, mut brain) = mem_pair();
             let (backends, h) = fakes::backends(Some(FAKE_TARGET));
             let mut cfg = ClientConfig::new("test");
@@ -739,15 +770,66 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget), listen);
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
         };
-        check(&["done"], u64::MAX, Ok(()), 1);
-        check(&["stopped"], 2, Err("task stopped".into()), 1);
-        check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
-        check(&["active", "done"], 2, Ok(()), 2);
+        check(&["done"], u64::MAX, Ok(()), 1, false);
+        check(&["stopped"], 2, Err("task stopped".into()), 1, false);
+        check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1, false);
+        check(&["active", "done"], 2, Ok(()), 2, false);
+        // External listeners keep pumping after task completion, and expire normally.
+        check(&["done"], 2, Ok(()), 2, true);
+        check(&["stopped"], 2, Ok(()), 2, true);
+    }
+
+    #[test]
+    fn listen_requires_a_private_background_session_without_an_initial_task() {
+        let a = parse_args(&s(&[
+            "--listen",
+            "--private",
+            "notepad",
+            "--mode",
+            "background",
+            "--seconds",
+            "60",
+        ]))
+        .unwrap();
+        assert!(a.listen);
+        assert!(a.text.is_none());
+        for bad in [
+            vec!["--listen"],
+            vec![
+                "--listen",
+                "--private",
+                "notepad",
+                "--mode",
+                "background",
+                "--text",
+                "hi",
+            ],
+            vec![
+                "--listen",
+                "--private",
+                "notepad",
+                "--mode",
+                "background",
+                "--seconds",
+                "0",
+            ],
+            vec![
+                "--listen",
+                "--private",
+                "notepad",
+                "--mode",
+                "background",
+                "--brain",
+                "ws://example.com:8765/v1/session",
+            ],
+        ] {
+            assert!(parse_args(&s(&bad)).is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]
