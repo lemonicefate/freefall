@@ -54,7 +54,7 @@ class PrivateControlTests(unittest.IsolatedAsyncioTestCase):
                             hub.sessions.remove(session)
                         session = Attached()
                         hub.sessions.add(session)
-                        self.assertEqual(await bridge.call("observe"), {"op": "observe"})
+                        self.assertEqual(await bridge.call("observe"), {"op": "observe", "include_elements": True})
                         self.assertEqual(
                             await bridge.call("act", lines=['type "test"']),
                             {"op": "act", "lines": ['type "test"']},

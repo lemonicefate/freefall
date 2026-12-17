@@ -1716,13 +1716,26 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
-                return dict(
+                result = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                if args.get("include_elements") and self.owner and self.private_capture and self.platform == "windows":
+                    table = await self.elements.wait_for(f.seq, f.width, f.height)
+                    # Only matching-frame identifiers, roles and bounds. Do not
+                    # export UIA text, values, or hidden content to the MCP agent.
+                    if table is not None and table.frame_seq == f.seq:
+                        result["elements"] = [
+                            {"n": n, **{k: el[k] for k in ("role", "x", "y", "w", "h")}}
+                            for n, el in table.elements.items()
+                            if el.get("enabled") is not False
+                        ]
+                    else:
+                        result["elements"] = []
+                return result
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":

@@ -214,6 +214,8 @@ class Hub:
                         session.owner and session.private_capture and session.platform == "windows"
                     ):
                         raise ValueError("no verified private Windows session; refusing control")
+                    if private_control and req["op"] == "observe":
+                        req = {"op": "observe", "include_elements": True}
                     result = {"value": await session.call(**req)}
             except ValueError as exc:
                 result = {"error": str(exc)}
